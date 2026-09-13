@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "extra": {
+      "eas": {
+        "projectId": "defec03b-079b-4d53-85dd-9a9128a00fd1"
+      }
+    },
+    "ios": {
+      "bundleIdentifier": "com.superlottoapp.pbalertsserver"
+    }
+  }
+}
