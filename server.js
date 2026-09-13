@@ -1,7 +1,20 @@
 /**
  * Powerball Winner Alerts — Backend Server
  * Pick 5 numbers (1-69) + Powerball (1-26)
+ * Optional Power Play add-on: multiplies non-jackpot prizes by the drawing's 2x/3x/4x/5x/10x multiplier
  * Draws: Monday, Wednesday & Saturday at 11 PM ET
+ *
+ * FIX (this version): checkTicket already expected ticket.powerball, but the client never sent
+ * it, so pbMatch was always false and real Powerball-match tiers could never fire. That's fixed
+ * app-side. This version also adds Power Play support.
+ *
+ * NOTE on the Power Play multiplier value: the drawing's Power Play number is announced once per
+ * drawing (same for every Power Play player that draw), not chosen by the player. I could not
+ * independently confirm the exact field name powerball.com's internal recent-numbers endpoint
+ * uses for it, so this fetch checks several plausible field names and falls back to NOT applying
+ * a multiplier (Power Play tickets are scored at base value) if none are found, logging a warning
+ * so it's visible in Railway logs. Worth verifying against a real drawing once deployed — check
+ * the logged raw response shape if you see the warning fire.
  */
 
 const express = require("express");
@@ -33,24 +46,45 @@ function saveUsers(users) {
   fs.writeFileSync(DB_FILE, JSON.stringify(users, null, 2));
 }
 
-const PRIZES = {
-  "5pb": "JACKPOT",
-  "5": 1000000,
-  "4pb": 50000,
-  "4": 100,
-  "3pb": 100,
-  "3": 7,
-  "2pb": 7,
-  "1pb": 4,
-  "0pb": 4,
-};
+// Official Powerball prize matrix (base + Power Play columns).
+// Match 5 (no PB) with Power Play is always a flat $2,000,000 regardless of the drawn
+// multiplier — the one exception to straight base x multiplier math. Keep in sync with App.js.
+const PRIZE_TIERS = [
+  { white: 5, pb: true,  jackpot: true },
+  { white: 5, pb: false, base: 1000000, flatPP: 2000000 },
+  { white: 4, pb: true,  base: 50000,  m2: 100000, m3: 150000, m4: 200000, m5: 250000, m10: 500000 },
+  { white: 4, pb: false, base: 100,    m2: 200,    m3: 300,    m4: 400,    m5: 500,    m10: 1000 },
+  { white: 3, pb: true,  base: 100,    m2: 200,    m3: 300,    m4: 400,    m5: 500,    m10: 1000 },
+  { white: 3, pb: false, base: 7,      m2: 14,     m3: 21,     m4: 28,     m5: 35,     m10: 70 },
+  { white: 2, pb: true,  base: 7,      m2: 14,     m3: 21,     m4: 28,     m5: 35,     m10: 70 },
+  { white: 1, pb: true,  base: 4,      m2: 8,      m3: 12,     m4: 16,     m5: 20,     m10: 40 },
+  { white: 0, pb: true,  base: 4,      m2: 8,      m3: 12,     m4: 16,     m5: 20,     m10: 40 },
+];
 
 function checkTicket(ticket, draw) {
   const matched = ticket.numbers.filter(n => draw.numbers.includes(n)).length;
   const pbMatch = ticket.powerball === draw.powerball;
-  const key = pbMatch ? `${matched}pb` : `${matched}`;
-  const prize = PRIZES[key] || 0;
-  return { matched, pbMatch, prize };
+  const tier = PRIZE_TIERS.find(t => t.white === matched && t.pb === pbMatch);
+  if (!tier) return { matched, pbMatch, prize: 0 };
+  if (tier.jackpot) return { matched, pbMatch, prize: "JACKPOT" };
+  if (!ticket.powerPlay) return { matched, pbMatch, prize: tier.base };
+  if (tier.flatPP) return { matched, pbMatch, prize: tier.flatPP };
+  if (!draw.powerPlayMultiplier) return { matched, pbMatch, prize: tier.base }; // multiplier unknown this draw — fall back to base
+  const key = `m${draw.powerPlayMultiplier}`;
+  return { matched, pbMatch, prize: tier[key] || tier.base };
+}
+
+function extractPowerPlayMultiplier(data) {
+  // Try several plausible field names/shapes before giving up.
+  const candidates = [
+    data.multiplier, data.field3, data.powerPlay, data.power_play,
+    data.PowerPlay, data.multiplierNumber,
+  ];
+  for (const c of candidates) {
+    const n = parseInt(c, 10);
+    if ([2, 3, 4, 5, 10].includes(n)) return n;
+  }
+  return null;
 }
 
 async function fetchLatestDrawing() {
@@ -60,7 +94,11 @@ async function fetchLatestDrawing() {
     const data = res.data[0];
     const nums = data.field1.split(",").map(Number);
     const pb = parseInt(data.field2);
-    return { numbers: nums, powerball: pb, date: data.draw_date };
+    const powerPlayMultiplier = extractPowerPlayMultiplier(data);
+    if (powerPlayMultiplier === null) {
+      console.warn("Could not find a Power Play multiplier field on the powerball.com response. Power Play tickets will be scored at base value this run. Raw fields:", Object.keys(data));
+    }
+    return { numbers: nums, powerball: pb, date: data.draw_date, powerPlayMultiplier };
   } catch (err) {
     console.error("Could not fetch Powerball results:", err.message);
     throw err;
@@ -68,7 +106,8 @@ async function fetchLatestDrawing() {
 }
 
 function buildWinMessage(draw, ticketResults, totalWon, hasJackpot) {
-  const winningNums = draw.numbers.join("-") + " PB:" + draw.powerball;
+  const winningNums = draw.numbers.join("-") + " PB:" + draw.powerball
+    + (draw.powerPlayMultiplier ? ` (Power Play: ${draw.powerPlayMultiplier}x)` : "");
   const lines = ticketResults
     .map((r, i) => {
       if (!r.prize) return null;
@@ -103,7 +142,7 @@ async function checkAllUsersAndNotify() {
   let draw;
   try {
     draw = await fetchLatestDrawing();
-    console.log(`Draw: ${draw.numbers.join("-")} PB:${draw.powerball} (${draw.date})`);
+    console.log(`Draw: ${draw.numbers.join("-")} PB:${draw.powerball} (${draw.date}) PowerPlay:${draw.powerPlayMultiplier || "unknown"}`);
   } catch (err) {
     console.error("Could not fetch results:", err.message);
     return;
@@ -184,10 +223,21 @@ app.get("/check-now", async (req, res) => {
 app.get("/stats", (req, res) => {
   const users = loadUsers();
   const active = Object.values(users).filter(u => u.active).length;
+
+  // Apple's Small Business Program was submitted 2026-09-12.
+  // Approval + the 15% rate typically take effect on Apple's next fiscal
+  // period boundary after approval — update this date once you get the
+  // approval email, then the calc below switches automatically.
+  const APPLE_SMALL_BIZ_EFFECTIVE_DATE = null; // e.g. new Date("2026-10-01") once approved
+  const APPLE_RATE = (APPLE_SMALL_BIZ_EFFECTIVE_DATE && new Date() >= APPLE_SMALL_BIZ_EFFECTIVE_DATE)
+    ? 0.15
+    : 0.30;
+  const netPerUser = 2.99 * (1 - APPLE_RATE);
+
   res.json({
     totalUsers: Object.keys(users).length,
     activeSubscribers: active,
-    estimatedAnnualRevenue: `$${(active * 2.54).toFixed(2)}`,
+    estimatedAnnualRevenue: `$${(active * netPerUser).toFixed(2)}`,
   });
 });
 
